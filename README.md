@@ -1,0 +1,117 @@
+# rtsp-backchannel-harness
+
+Tests two-way audio over the ONVIF RTSP backchannel on a doorbell or camera that has its own microphone. The speaker plays a loud square-wave sweep and the device's own microphone reports whether it came out, so nobody has to stand there and listen. Runs can go unattended.
+
+It was written to chase [AlexxIT/go2rtc#2817](https://github.com/AlexxIT/go2rtc/issues/2817), where go2rtc's first talk to a Dahua doorbell sometimes failed. A proposed fix is in [AlexxIT/go2rtc#2849](https://github.com/AlexxIT/go2rtc/pull/2849).
+
+It was built and checked on a Dahua DHI-VTO2202F-P-S2, firmware 4.600.0000000.4.R, and the RTSP paths in `vto.py` are that doorbell's. For another model, change `MAIN` there.
+
+The sound is loud and the speaker is busy while a scenario runs, so nobody can talk through the doorbell at the same time.
+
+## What you need
+
+- Python 3, standard library only.
+- The doorbell's audio encoding set to G.711 (PCMA or PCMU). The harness decodes its microphone and can't decode AAC. The unit above ran PCMA at 16 kHz.
+- For `e2e.py`: a go2rtc binary, and `ffmpeg` on the `PATH` (go2rtc runs it to play the sound file).
+- Optional: [`hab`](https://github.com/balloob/home-assistant-build-cli) logged in to a Home Assistant that runs a Frigate app. See [Frigate extras](#frigate-extras).
+
+## Settings
+
+| Variable | Meaning |
+|---|---|
+| `VTO_HOST` | Required. The doorbell's address, for example `192.168.1.40`. |
+| `VTO_USER` | RTSP user. Default `admin`. |
+| `VTO_PASSWORD` | RTSP password. If unset, the harness tries to read it from Frigate's config through `hab`, and stops with a message when it can't. It is never stored or printed. |
+| `VTO_LOCK` | Lock file. Default `vto-<host>.lock` in the system temp directory, so every checkout on the machine shares one lock per doorbell. |
+| `VTO_MIN_CONNECT_INTERVAL` | Seconds between new connections. Default `0.6`. The doorbell answers 503 to faster ones. |
+
+```powershell
+$env:VTO_HOST = '192.168.1.40'
+$env:VTO_PASSWORD = '...'
+python probe.py --list
+```
+
+On Linux or macOS, use `export VTO_HOST=192.168.1.40`.
+
+## probe.py: raw RTSP scenarios
+
+Each scenario opens its own RTSP sessions to the doorbell and prints one line of facts.
+
+```sh
+python probe.py --list              # what there is
+python probe.py                     # every quick scenario, a few seconds each
+python probe.py exclusive replay    # only these, by name
+python probe.py replay --repeat 5   # default is 3
+```
+
+`--slow` adds scenarios that hold the speaker for up to 2 minutes. `--disruptive` adds one that opens many sessions and may disturb other viewers of the doorbell.
+
+After the scenarios it prints whether Frigate kept streaming (or `not checked`) and saves the full run to `runs/` as JSON, with credentials redacted.
+
+```text
+$ python probe.py exclusive
+exclusive          second with Require: [404, 404, 404] (refusal takes 44 ms max); without: 200
+Frigate: kept streaming
+saved runs/20261213-013955-probe.json
+```
+
+## e2e.py: a go2rtc build against the doorbell
+
+Starts a local go2rtc with the doorbell as a stream, keeps an RTSP reader on its audio (so the source is already playing when a talk starts, as it is in Frigate), and plays the sweep into the stream through go2rtc's `/api/ffmpeg`. That is the same RTSP backchannel code path a WebRTC microphone takes.
+
+```sh
+python e2e.py --go2rtc /path/to/go2rtc --layout original --talks 5 --gap 8
+```
+
+For each talk it reports go2rtc's API status and time, whether the sound was heard (peak level and onset), the longest gap in the reader's audio, and go2rtc's log lines about errors. With `--runs N` it restarts go2rtc each time and counts how many runs heard each talk.
+
+- `--layout original`: one source carries both the microphone and the speaker.
+- `--layout talk-only`: audio comes from a source without the speaker, and a second, talk-only source is opened per talk.
+- `--preset burst|idle|parallel`: three talks 2 s apart; a talk, 45 s idle, two more; two at once.
+- `--no-consumer`: no reader, so each talk starts a fresh session.
+- `--trace`: RTSP trace logs, saved redacted.
+
+Runs take 1 to 5 minutes.
+
+## How it hears the sound
+
+A second RTSP session plays the doorbell's microphone. It doesn't ask for the speaker, so it never takes it. The level is measured every 100 ms. A talk counts as heard when the level, at least 60 and 8 times the resting level, starts within 1.5 s of the first packet and holds for 0.2 s. A car or a voice outside doesn't pass that.
+
+The microphone filters a steady tone or noise from its own speaker. Only loud square-wave sweeps get through: the level goes from 8 at rest to 70 to 2,200.
+
+## Frigate extras
+
+Both scripts work without Frigate. When `hab` is installed and finds a started Frigate app, they also:
+
+- read the doorbell's password from Frigate's config, if `VTO_PASSWORD` isn't set;
+- refuse to start while someone talks through Frigate;
+- compare Frigate's go2rtc streams from the doorbell before and after, to show that Frigate kept receiving.
+
+Otherwise they print one `note: Frigate checks skipped (...)` line and carry on.
+
+## Locking
+
+Each run takes the lock file first, so two runs never use the doorbell at once. It then waits until the speaker is free. A lock older than 20 minutes counts as stale. WSL has its own temp directory, so set `VTO_LOCK` to the same path in both to share a lock between Windows and WSL.
+
+## What the doorbell does
+
+Checked on 2026-12-12 and 2026-12-13, firmware 4.600.0000000.4.R, while Frigate kept streaming from it.
+
+| Behavior | Result |
+|---|---|
+| Speaker is exclusive | A connection that sends `Require: www.onvif.org/ver20/backchannel` holds the speaker from its `DESCRIBE`. Any other connection with the header gets `404` (12 of 12), even when the first only plays the microphone. Without the header it gets `200`. |
+| Speaker added to a playing session | `SETUP` of the speaker track after `PLAY` returns `200` and the sound comes out. The microphone keeps streaming, with at most a 135 ms gap (normally about 60 ms). |
+| Second `PLAY` after that `SETUP`, as ONVIF asks | `500` in 6 of 6 tries, for the session URL and the track URL alike (2026-12-13). The speaker stays silent and the doorbell drops the connection. Without it, the sound came out in 3 of 3 tries. |
+| Talk cycles in one session | `SETUP` the speaker, talk, `TEARDOWN` the track URL: worked 3 times in a row, microphone gap at most 160 ms. |
+| Session with only the speaker track | Works. |
+| Speaker codecs | PCMU and PCMA at 8 and 16 kHz, and L16 at 8 and 16 kHz, all play. AAC is offered but untested. |
+| Releasing the speaker | Free about 0.1 s after a `TEARDOWN`, and 0.05 s after a connection drops without one. Asking again right after a `TEARDOWN` worked 12 of 12 times. |
+| Idle playing session | Dropped after about 80 s, though its `SETUP` reply announces `timeout=60`. A `GET_PARAMETER` every 30 s kept one alive past 100 s. |
+| Second `DESCRIBE` on one connection | `400`, then the doorbell closes the connection. |
+| Connection rate | Faster than one new connection per 250 to 500 ms gets `503` and dropped connections for several seconds. One per 500 ms is fine. |
+| Keepalive in a playing session | `OPTIONS`, `GET_PARAMETER` and `SET_PARAMETER` all return `200`. |
+
+Two go2rtc behaviors the harness measured on this doorbell (go2rtc builds `41e43dc` and master `c57d773`, 2026-12-12):
+
+- The first talk on a source that is already playing failed in 2 of 5 runs on `41e43dc` and 1 of 5 on master. The second talk worked in 5 of 5 runs on both. That is [#2817](https://github.com/AlexxIT/go2rtc/issues/2817).
+- Talks that start within about 4 s of the previous one are often silent, on every build and from a raw RTSP client too. The cause is unknown: go2rtc sends the same audio each time.
