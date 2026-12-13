@@ -175,6 +175,7 @@ def speaker_in_use_by_frigate(snap: dict | None) -> bool:
 # One lock per doorbell, shared by every checkout on this machine (WSL has its own temp directory: set VTO_LOCK to share).
 LOCK = Path(os.environ.get('VTO_LOCK') or Path(tempfile.gettempdir()) / f"vto-{re.sub(r'[^A-Za-z0-9._-]', '_', HOST)}.lock")
 LOCK_STALE_S = 20 * 60
+LOCK_UNWRITTEN_S = 5  # a run creates the file just before it writes its JSON, so an unreadable one is held until it is this old
 
 
 @contextlib.contextmanager
@@ -191,9 +192,14 @@ def device_lock(owner: str, wait_s: float = 0):
         except FileExistsError:
             try:
                 held = json.loads(LOCK.read_text())
-            except (OSError, ValueError):
-                held = {'since': 0}
-            if time.time() - held.get('since', 0) > LOCK_STALE_S:
+                since, limit = held['since'], LOCK_STALE_S
+            except (OSError, ValueError, KeyError, TypeError):
+                held = {}
+                try:
+                    since, limit = LOCK.stat().st_mtime, LOCK_UNWRITTEN_S
+                except OSError:
+                    continue  # released meanwhile
+            if time.time() - since > limit:
                 LOCK.unlink(missing_ok=True)
                 continue
             if now() >= deadline:

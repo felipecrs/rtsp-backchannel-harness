@@ -134,7 +134,7 @@ Otherwise they print one `note: Frigate checks skipped (...)` line and carry on.
 
 ## Locking
 
-Each run takes the lock file first, so two runs never use the doorbell at once. It then waits until the speaker is free. A lock older than 20 minutes counts as stale. WSL has its own temp directory, so set `VTO_LOCK` to the same path in both to share a lock between Windows and WSL.
+Each run takes the lock file first, so two runs never use the doorbell at once. It then waits until the speaker is free. A lock older than 20 minutes counts as stale, and a lock file still being written counts as held for 5 s. `python test_lock.py` checks this without a doorbell. WSL has its own temp directory, so set `VTO_LOCK` to the same path in both to share a lock between Windows and WSL.
 
 ## What the doorbell does
 
