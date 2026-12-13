@@ -104,7 +104,7 @@ standard #1: SETUP 200, PLAY 200, heard (peak 2040, rest 8)
 standard: heard 1/1 (SETUP [200]; PLAY [200])
 ```
 
-The speaker is the first `a=sendonly` audio track whose codec is PCMU, PCMA or L16. Some cameras label their microphone `sendonly` too, so the codec decides. The camera's SDP needs `a=rtpmap` lines for that. The tests that need a playing session set up the camera's microphone track first.
+The speaker is the first `a=sendonly` audio track whose codec is PCMU, PCMA or L16. A camera can offer several speaker codecs (the Thingino offers AAC, PCMU and PCMA, all `sendonly`), and the harness encodes only those three. The camera's SDP needs `a=rtpmap` lines for that. The tests that need a playing session set up the first track that is not `sendonly` (the camera's video, on the Thingino), read it, and check that it streams before the late `SETUP`. Their lines also show that stream's packet count before and after the talk and its longest gap, so a stall shows. A try whose `rest` level is above 50 is marked as noisy: the doorbell was hearing the room, so don't trust its result.
 
 ### Results
 
@@ -115,6 +115,9 @@ Run on 2026-12-13, judged by the doorbell's microphone. The Thingino column come
 | Second talk session while one plays | Heard in 3 of 3 tries | `404` |
 | Late speaker `SETUP`, no `PLAY` | `200`, silent in 3 of 3 tries | Plays |
 | Late speaker `SETUP`, then `PLAY` of the session or the track | Heard in 6 of 6 tries | `500` in 6 of 6 tries, then the connection drops |
+| Camera stream during a late `SETUP` | No `PLAY`: stalled 1.7 s and 2.1 s in 2 of 3 tries. With `PLAY`: longest gap 143 ms in 6 of 6 tries. | Microphone gap at most 135 ms, with no second `PLAY` |
+
+The heard and silent rows for the Thingino come from a night run (doorbell microphone at rest, level 8) in which the second-session and late tests did not yet read the camera's video. The stream row comes from a later run with the video playing. The doorbell heard the room then (rest level up to 1,178), so that run's heard results were unusable, and the heard rows still need a rerun in a quiet room. `camera.py` now marks such tries as noisy.
 
 ## How it hears the sound
 

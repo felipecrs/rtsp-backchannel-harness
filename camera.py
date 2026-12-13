@@ -17,7 +17,8 @@ import time
 from urllib.parse import urlsplit
 
 import vto
-from vto import Media, Session
+from probe import max_gap_ms
+from vto import Media, Session, now
 
 TESTS = {
     'standard': 'SETUP the speaker, PLAY, talk',
@@ -27,11 +28,13 @@ TESTS = {
     'late-track': 'SETUP the speaker in a playing session, then PLAY the speaker track',
 }
 LOCK_WAIT_S = 30 * 60
+NOISY_REST = 50  # a doorbell microphone at rest reads about 8; above this it hears the room and 'heard' means little
 
 
 def find_speaker(medias: list[Media]) -> tuple[Media, tuple[int, str, int]]:
-    """The first sendonly audio track with a codec we can encode. Some cameras label their microphone
-    sendonly too, so the codec decides. shortcut: needs a=rtpmap lines; static payload types without one are skipped."""
+    """The first sendonly audio track with a codec we can encode. A camera offers several speaker codecs
+    (a Thingino: AAC, PCMU, PCMA) and we encode only PCMU, PCMA and L16.
+    shortcut: needs a=rtpmap lines; static payload types without one are skipped."""
     for m in medias:
         if m.kind == 'audio' and m.direction == 'sendonly':
             for pt, (name, rate) in m.codecs.items():
@@ -41,10 +44,21 @@ def find_speaker(medias: list[Media]) -> tuple[Media, tuple[int, str, int]]:
         f'  {m.kind} {m.control} {m.direction} {list(m.codecs.values())}' for m in medias))
 
 
-_SDP = ('v=0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=recvonly\r\na=control:track1\r\n'
+def find_stream(medias: list[Media]) -> Media:
+    """The first track the camera sends (its video or audio): not sendonly, since those are its speakers."""
+    for m in medias:
+        if m.direction != 'sendonly':
+            return m
+    raise RuntimeError('the camera offers no track to play besides its speakers')
+
+
+# a Thingino's SDP: video, then three speaker tracks (AAC, PCMU, PCMA) that are all sendonly
+_SDP = ('v=0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=sendrecv\r\na=control:track1\r\n'
         'm=audio 0 RTP/AVP 97\r\na=rtpmap:97 MPEG4-GENERIC/16000/1\r\na=sendonly\r\na=control:track2\r\n'
-        'm=audio 0 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendonly\r\na=control:track3\r\n')
+        'm=audio 0 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendonly\r\na=control:track3\r\n'
+        'm=audio 0 RTP/AVP 8\r\na=rtpmap:8 PCMA/8000\r\na=sendonly\r\na=control:track4\r\n')
 assert find_speaker(vto.parse_sdp(_SDP))[0].control == 'track3'
+assert find_stream(vto.parse_sdp(_SDP)).control == 'track1'
 
 
 def camera_config() -> tuple[str, str | None, str | None]:
@@ -74,19 +88,19 @@ class Camera:
             raise RuntimeError(f'camera DESCRIBE {r.code}' + (' (set CAM_USER and CAM_PASSWORD)' if r.code == 401 else ''))
         return find_speaker(s.medias)
 
-    def playing(self, s: Session, speaker: Media):
-        """DESCRIBE done; SETUP the first other track (the audio one if there is one) and PLAY."""
-        others = [m for m in s.medias if m is not speaker]
-        stream = next((m for m in others if m.kind == 'audio'), others[0] if others else None)
-        if stream is None:
-            raise RuntimeError('the camera has no track to play besides its speaker')
-        r, ch = s.setup(stream, 0)
-        if r.code != 200:
-            raise RuntimeError(f'SETUP of the camera stream {r.code}')
+    def playing(self, s: Session) -> int:
+        """DESCRIBE done; SETUP and PLAY the camera's own stream, and check that it really sends. Returns its channel."""
+        r, ch = s.setup(find_stream(s.medias), 0)
+        if r.code != 200 or ch is None:
+            raise RuntimeError(f'SETUP of the camera stream {r.code}, channel {ch}')
         s.listen(ch)
         r = s.play()
         if r.code != 200:
             raise RuntimeError(f'PLAY of the camera stream {r.code}')
+        time.sleep(1.0)
+        if not s.packets.get(ch):
+            raise RuntimeError('the camera stream sent no packets after PLAY')
+        return ch
 
 
 def talk(s: Session, ch: int | None, codec: tuple[int, str, int], listener: vto.Listener) -> dict | None:
@@ -101,12 +115,18 @@ def talk(s: Session, ch: int | None, codec: tuple[int, str, int], listener: vto.
     return {k: h[k] for k in ('heard', 'baseline', 'peak', 'onset_ms')}
 
 
+def stream_stats(s: Session, ch: int, packets_before: int, t_from: float) -> dict:
+    """The camera stream's packets before and after, and its longest gap since t_from: a stall shows here."""
+    return {'packets_before': packets_before, 'packets_after': s.packets.get(ch, 0), 'max_gap_ms': max_gap_ms(s, ch, t_from, now())}
+
+
 def heard_str(h: dict | None) -> str:
     if h is None:
         return 'no talk'
     if 'error' in h:
         return f"NOT heard (error: {h['error']})"
-    return f"{'heard' if h['heard'] else 'NOT heard'} (peak {h['peak']}, rest {h['baseline']})"
+    return (f"{'heard' if h['heard'] else 'NOT heard'} (peak {h['peak']}, rest {h['baseline']})"
+            + (' [noisy room, unreliable]' if h['baseline'] > NOISY_REST else ''))
 
 
 def run_standard(cam: Camera, listener) -> dict:
@@ -124,13 +144,14 @@ def run_exclusive(cam: Camera, listener) -> dict:
     s, s2 = cam.session(), None
     try:
         speaker, codec = cam.describe(s)
-        cam.playing(s, speaker)
-        time.sleep(0.5)
+        stream = cam.playing(s)
+        n0, t0 = s.packets[stream], now()
         s2 = cam.session()
         out = {'second_describe': s2.describe().code, 'setup': None, 'play': None, 'talk': None}
         if out['second_describe'] == 200:
             r, ch = s2.setup(speaker, 2)
             out.update(setup=r.code, play=s2.play().code, talk=talk(s2, ch if r.code == 200 else None, codec, listener))
+        out['stream'] = stream_stats(s, stream, n0, t0)
         return out
     finally:
         for x in (s2, s):
@@ -142,8 +163,8 @@ def run_late(cam: Camera, listener, play: str) -> dict:
     s = cam.session()
     try:
         speaker, codec = cam.describe(s)
-        cam.playing(s, speaker)
-        time.sleep(1.0)
+        stream = cam.playing(s)
+        n0, t0 = s.packets[stream], now()
         r, ch = s.setup(speaker, 2)
         p = None
         if play == 'session':
@@ -151,8 +172,9 @@ def run_late(cam: Camera, listener, play: str) -> dict:
         elif play == 'track':
             p = s.request('PLAY', s.track_url(speaker)).code
         time.sleep(0.5)
-        return {'setup': r.code, 'play': p, 'alive': s.closed_at is None,
-                'talk': talk(s, ch if r.code == 200 else None, codec, listener)}
+        t = talk(s, ch if r.code == 200 else None, codec, listener)
+        return {'setup': r.code, 'play': p, 'alive': s.closed_at is None, 'talk': t,
+                'stream': stream_stats(s, stream, n0, t0)}
     finally:
         s.close(wait=True)
 
@@ -175,6 +197,9 @@ def line(name: str, i: int, x: dict) -> str:
     if 'alive' in x:
         parts.append('connection ' + ('alive' if x['alive'] else 'DROPPED'))
     parts.append(heard_str(x['talk']))
+    if 'stream' in x:
+        st = x['stream']
+        parts.append(f"camera stream {st['packets_before']} -> {st['packets_after']} packets, max gap {st['max_gap_ms']:.0f} ms")
     return f'{name} #{i}: ' + ', '.join(parts)
 
 
@@ -185,7 +210,12 @@ def summary(name: str, tries: list[dict]) -> str:
                       for k, label in (('second_describe', 'second DESCRIBE'), ('setup', 'SETUP'), ('play', 'PLAY'))
                       if any(x.get(k) is not None for x in tries))
     dropped = sum(x.get('alive') is False for x in tries)
-    return f'{name}: heard {heard}/{n}' + (f' ({codes})' if codes else '') + (f', connection dropped {dropped}/{n}' if dropped else '')
+    noisy = sum(bool(x.get('talk') and x['talk'].get('baseline', 0) > NOISY_REST) for x in tries)
+    streams = [x['stream'] for x in tries if 'stream' in x]
+    stalled = sum(st['packets_after'] <= st['packets_before'] for st in streams)
+    return (f'{name}: heard {heard}/{n}' + (f' ({codes})' if codes else '') + (f', connection dropped {dropped}/{n}' if dropped else '')
+            + (f', judge noisy in {noisy}/{n}' if noisy else '')
+            + (f", camera stream max gap {max(st['max_gap_ms'] for st in streams):.0f} ms" + (f', stopped {stalled}/{n}' if stalled else '') if streams else ''))
 
 
 def main():
