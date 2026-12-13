@@ -459,9 +459,12 @@ class Session:
     def media(self, kind='audio', direction='recvonly') -> Media:
         return next(m for m in self.medias if m.kind == kind and m.direction == direction)
 
+    def track_url(self, media: Media) -> str:
+        return media.control if '://' in media.control else f'{self.url}/{media.control}'
+
     def setup(self, media: Media, interleaved: int = 0) -> tuple[Response, int | None]:
         """Returns the channel the doorbell assigns: it picks its own, whatever we ask for."""
-        r = self.request('SETUP', f'{self.url}/{media.control}',
+        r = self.request('SETUP', self.track_url(media),
                          [f'Transport: RTP/AVP/TCP;unicast;interleaved={interleaved}-{interleaved + 1}'])
         m = re.search(r'interleaved=(\d+)', r.headers.get('transport', ''))
         ch = int(m.group(1)) if m else None

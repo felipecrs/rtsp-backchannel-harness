@@ -1,6 +1,6 @@
 # rtsp-backchannel-harness
 
-Tests two-way audio over the ONVIF RTSP backchannel on a doorbell or camera that has its own microphone. The speaker plays a loud square-wave sweep and the device's own microphone reports whether it came out, so nobody has to stand there and listen. Runs can go unattended.
+Tests two-way audio over the ONVIF RTSP backchannel on a doorbell or camera that has its own microphone. The speaker plays a loud square-wave sweep and the device's own microphone reports whether it came out, so nobody has to stand there and listen. Runs can go unattended. `probe.py` and `e2e.py` test the doorbell's own speaker. `camera.py` tests another ONVIF camera's speaker, with the doorbell's microphone as the judge.
 
 It was written to chase [AlexxIT/go2rtc#2817](https://github.com/AlexxIT/go2rtc/issues/2817), where go2rtc's first talk to a Dahua doorbell sometimes failed. A proposed fix is in [AlexxIT/go2rtc#2849](https://github.com/AlexxIT/go2rtc/pull/2849).
 
@@ -72,6 +72,49 @@ For each talk it reports go2rtc's API status and time, whether the sound was hea
 - `--trace`: RTSP trace logs, saved redacted.
 
 Runs take 1 to 5 minutes.
+
+## camera.py: talk flows on any ONVIF camera
+
+Runs the same flows against a camera with a speaker. The camera plays the sweep and the doorbell's microphone judges it, so the doorbell must be able to hear the camera: put them in one room, or point the camera's speaker at the doorbell. It needs `VTO_HOST` and the doorbell's password as above, plus the camera:
+
+| Variable | Meaning |
+|---|---|
+| `CAM_URL` | The camera's RTSP URL, for example `rtsp://192.168.1.36/ch0`. Don't put the login in it. |
+| `CAM_USER`, `CAM_PASSWORD` | The camera's digest login. Leave both unset if it has none. |
+
+```sh
+python camera.py                                  # all five tests, 3 tries each
+python camera.py standard                         # one test
+python camera.py late-none late-track --repeat 5
+```
+
+| Test | What it does |
+|---|---|
+| `standard` | `SETUP` the speaker, `PLAY`, talk. |
+| `exclusive` | A second talk session while one is playing. |
+| `late-none` | `SETUP` the speaker in a playing session, then no `PLAY`. |
+| `late-session` | The same, then `PLAY` of the session. |
+| `late-track` | The same, then `PLAY` of the speaker track. |
+
+Each try prints one line and each test ends with a summary line:
+
+```text
+$ python camera.py standard --repeat 1
+standard #1: SETUP 200, PLAY 200, heard (peak 2040, rest 8)
+standard: heard 1/1 (SETUP [200]; PLAY [200])
+```
+
+The speaker is the first `a=sendonly` audio track whose codec is PCMU, PCMA or L16. Some cameras label their microphone `sendonly` too, so the codec decides. The camera's SDP needs `a=rtpmap` lines for that. The tests that need a playing session set up the camera's microphone track first.
+
+### Results
+
+Run on 2026-12-13, judged by the doorbell's microphone. The Thingino column comes from `camera.py`, the Dahua one from `probe.py` (`exclusive` and `replay`).
+
+| | Thingino camera, LIVE555 2025.10.13 | Dahua DHI-VTO2202F-P-S2 |
+|---|---|---|
+| Second talk session while one plays | Heard in 3 of 3 tries | `404` |
+| Late speaker `SETUP`, no `PLAY` | `200`, silent in 3 of 3 tries | Plays |
+| Late speaker `SETUP`, then `PLAY` of the session or the track | Heard in 6 of 6 tries | `500` in 6 of 6 tries, then the connection drops |
 
 ## How it hears the sound
 

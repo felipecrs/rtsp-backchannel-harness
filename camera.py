@@ -1,0 +1,224 @@
+"""Talk-flow tests on any ONVIF camera with a speaker, judged by the doorbell's microphone.
+
+The camera plays a loud sweep through its speaker and `vto.Listener()` (the doorbell, VTO_HOST) says whether
+it heard it, so the doorbell must be able to hear the camera. The camera is set by CAM_URL
+(for example rtsp://camera/ch0) with CAM_USER and CAM_PASSWORD.
+
+  python camera.py                       # every test, 3 tries each
+  python camera.py late-none late-track --repeat 5
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+from urllib.parse import urlsplit
+
+import vto
+from vto import Media, Session
+
+TESTS = {
+    'standard': 'SETUP the speaker, PLAY, talk',
+    'exclusive': 'a second talk session while one plays',
+    'late-none': 'SETUP the speaker in a playing session, then no PLAY',
+    'late-session': 'SETUP the speaker in a playing session, then PLAY the session',
+    'late-track': 'SETUP the speaker in a playing session, then PLAY the speaker track',
+}
+LOCK_WAIT_S = 30 * 60
+
+
+def find_speaker(medias: list[Media]) -> tuple[Media, tuple[int, str, int]]:
+    """The first sendonly audio track with a codec we can encode. Some cameras label their microphone
+    sendonly too, so the codec decides. shortcut: needs a=rtpmap lines; static payload types without one are skipped."""
+    for m in medias:
+        if m.kind == 'audio' and m.direction == 'sendonly':
+            for pt, (name, rate) in m.codecs.items():
+                if name.upper() in vto.ENCODERS:
+                    return m, (pt, name.upper(), rate)
+    raise RuntimeError('no sendonly audio track with PCMU, PCMA or L16 in the camera SDP:\n' + '\n'.join(
+        f'  {m.kind} {m.control} {m.direction} {list(m.codecs.values())}' for m in medias))
+
+
+_SDP = ('v=0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=recvonly\r\na=control:track1\r\n'
+        'm=audio 0 RTP/AVP 97\r\na=rtpmap:97 MPEG4-GENERIC/16000/1\r\na=sendonly\r\na=control:track2\r\n'
+        'm=audio 0 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendonly\r\na=control:track3\r\n')
+assert find_speaker(vto.parse_sdp(_SDP))[0].control == 'track3'
+
+
+def camera_config() -> tuple[str, str | None, str | None]:
+    url = os.environ.get('CAM_URL', '')
+    user, password = os.environ.get('CAM_USER'), os.environ.get('CAM_PASSWORD')
+    if not url:
+        sys.exit('set CAM_URL to the camera RTSP URL, e.g. rtsp://camera/ch0, and CAM_USER and CAM_PASSWORD')
+    if urlsplit(url).username:
+        sys.exit('put the camera login in CAM_USER and CAM_PASSWORD, not in CAM_URL')
+    if user and password is None:
+        sys.exit('set CAM_PASSWORD too')
+    return url, user, password
+
+
+class Camera:
+    def __init__(self):
+        self.url, self.user, self.password = camera_config()
+
+    def session(self) -> Session:
+        s = Session(self.url, require=True, auth=False)  # the header is what makes the camera offer its speaker
+        s.user, s.password = self.user, self.password
+        return s
+
+    def describe(self, s: Session):
+        r = s.describe()
+        if r.code != 200:
+            raise RuntimeError(f'camera DESCRIBE {r.code}' + (' (set CAM_USER and CAM_PASSWORD)' if r.code == 401 else ''))
+        return find_speaker(s.medias)
+
+    def playing(self, s: Session, speaker: Media):
+        """DESCRIBE done; SETUP the first other track (the audio one if there is one) and PLAY."""
+        others = [m for m in s.medias if m is not speaker]
+        stream = next((m for m in others if m.kind == 'audio'), others[0] if others else None)
+        if stream is None:
+            raise RuntimeError('the camera has no track to play besides its speaker')
+        r, ch = s.setup(stream, 0)
+        if r.code != 200:
+            raise RuntimeError(f'SETUP of the camera stream {r.code}')
+        s.listen(ch)
+        r = s.play()
+        if r.code != 200:
+            raise RuntimeError(f'PLAY of the camera stream {r.code}')
+
+
+def talk(s: Session, ch: int | None, codec: tuple[int, str, int], listener: vto.Listener) -> dict | None:
+    if ch is None:
+        return None
+    try:
+        t0 = s.send_audio(ch, codec, vto.test_signal(codec[2]))
+    except OSError as e:
+        return {'heard': False, 'error': repr(e)}
+    time.sleep(2.4)
+    h = listener.heard(t0)
+    return {k: h[k] for k in ('heard', 'baseline', 'peak', 'onset_ms')}
+
+
+def heard_str(h: dict | None) -> str:
+    if h is None:
+        return 'no talk'
+    if 'error' in h:
+        return f"NOT heard (error: {h['error']})"
+    return f"{'heard' if h['heard'] else 'NOT heard'} (peak {h['peak']}, rest {h['baseline']})"
+
+
+def run_standard(cam: Camera, listener) -> dict:
+    s = cam.session()
+    try:
+        speaker, codec = cam.describe(s)
+        r, ch = s.setup(speaker, 2)
+        p = s.play()
+        return {'setup': r.code, 'play': p.code, 'talk': talk(s, ch if r.code == 200 else None, codec, listener)}
+    finally:
+        s.close(wait=True)
+
+
+def run_exclusive(cam: Camera, listener) -> dict:
+    s, s2 = cam.session(), None
+    try:
+        speaker, codec = cam.describe(s)
+        cam.playing(s, speaker)
+        time.sleep(0.5)
+        s2 = cam.session()
+        out = {'second_describe': s2.describe().code, 'setup': None, 'play': None, 'talk': None}
+        if out['second_describe'] == 200:
+            r, ch = s2.setup(speaker, 2)
+            out.update(setup=r.code, play=s2.play().code, talk=talk(s2, ch if r.code == 200 else None, codec, listener))
+        return out
+    finally:
+        for x in (s2, s):
+            if x:
+                x.close(wait=True)
+
+
+def run_late(cam: Camera, listener, play: str) -> dict:
+    s = cam.session()
+    try:
+        speaker, codec = cam.describe(s)
+        cam.playing(s, speaker)
+        time.sleep(1.0)
+        r, ch = s.setup(speaker, 2)
+        p = None
+        if play == 'session':
+            p = s.play().code
+        elif play == 'track':
+            p = s.request('PLAY', s.track_url(speaker)).code
+        time.sleep(0.5)
+        return {'setup': r.code, 'play': p, 'alive': s.closed_at is None,
+                'talk': talk(s, ch if r.code == 200 else None, codec, listener)}
+    finally:
+        s.close(wait=True)
+
+
+def run(name: str, cam: Camera, listener: vto.Listener) -> dict:
+    if name == 'standard':
+        return run_standard(cam, listener)
+    if name == 'exclusive':
+        return run_exclusive(cam, listener)
+    return run_late(cam, listener, name.split('-', 1)[1])
+
+
+def line(name: str, i: int, x: dict) -> str:
+    parts = []
+    if 'second_describe' in x:
+        parts.append(f"second DESCRIBE {x['second_describe']}")
+    for k, label in (('setup', 'SETUP'), ('play', 'PLAY')):
+        if x.get(k) is not None:
+            parts.append(f'{label} {x[k]}')
+    if 'alive' in x:
+        parts.append('connection ' + ('alive' if x['alive'] else 'DROPPED'))
+    parts.append(heard_str(x['talk']))
+    return f'{name} #{i}: ' + ', '.join(parts)
+
+
+def summary(name: str, tries: list[dict]) -> str:
+    n = len(tries)
+    heard = sum(bool(x.get('talk') and x['talk']['heard']) for x in tries)
+    codes = '; '.join(f"{label} {sorted({x[k] for x in tries if x.get(k) is not None})}"
+                      for k, label in (('second_describe', 'second DESCRIBE'), ('setup', 'SETUP'), ('play', 'PLAY'))
+                      if any(x.get(k) is not None for x in tries))
+    dropped = sum(x.get('alive') is False for x in tries)
+    return f'{name}: heard {heard}/{n}' + (f' ({codes})' if codes else '') + (f', connection dropped {dropped}/{n}' if dropped else '')
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('tests', nargs='*', metavar='test',
+                    help='; '.join(f'{k}: {v}' for k, v in TESTS.items()) + ' (default: all)')
+    ap.add_argument('--repeat', type=int, default=3)
+    a = ap.parse_args()
+    bad = [t for t in a.tests if t not in TESTS]
+    if bad:
+        sys.exit(f'unknown test {bad}; choose from {list(TESTS)}')
+    names = a.tests or list(TESTS)
+    cam = Camera()
+
+    results = {}
+    with vto.device_lock('camera.py ' + ' '.join(names), wait_s=LOCK_WAIT_S):
+        listener = vto.Listener()
+        try:
+            for name in names:
+                tries = results[name] = []
+                for i in range(1, a.repeat + 1):
+                    try:
+                        x = run(name, cam, listener)
+                    except (RuntimeError, OSError, AssertionError) as e:
+                        x = {'talk': {'heard': False, 'error': repr(e)}}
+                    tries.append(x)
+                    print(line(name, i, x), flush=True)
+                    time.sleep(1.0)
+                print(summary(name, tries), flush=True)
+        finally:
+            listener.close()
+    print('saved', vto.save_run('camera', {'started': time.strftime('%Y-%m-%d %H:%M:%S'), 'results': results}))
+
+
+if __name__ == '__main__':
+    main()
