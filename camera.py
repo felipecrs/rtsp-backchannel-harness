@@ -28,7 +28,6 @@ TESTS = {
     'late-track': 'SETUP the speaker in a playing session, then PLAY the speaker track',
 }
 LOCK_WAIT_S = 30 * 60
-NOISY_REST = 50  # a doorbell microphone at rest reads about 8; above this it hears the room and 'heard' means little
 
 
 def find_speaker(medias: list[Media]) -> tuple[Media, tuple[int, str, int]]:
@@ -126,7 +125,7 @@ def heard_str(h: dict | None) -> str:
     if 'error' in h:
         return f"NOT heard (error: {h['error']})"
     return (f"{'heard' if h['heard'] else 'NOT heard'} (peak {h['peak']}, rest {h['baseline']})"
-            + (' [noisy room, unreliable]' if h['baseline'] > NOISY_REST else ''))
+            + (' [noisy room, unreliable]' if h['baseline'] > vto.NOISY_REST else ''))
 
 
 def run_standard(cam: Camera, listener) -> dict:
@@ -210,7 +209,7 @@ def summary(name: str, tries: list[dict]) -> str:
                       for k, label in (('second_describe', 'second DESCRIBE'), ('setup', 'SETUP'), ('play', 'PLAY'))
                       if any(x.get(k) is not None for x in tries))
     dropped = sum(x.get('alive') is False for x in tries)
-    noisy = sum(bool(x.get('talk') and x['talk'].get('baseline', 0) > NOISY_REST) for x in tries)
+    noisy = sum(bool(x.get('talk') and x['talk'].get('baseline', 0) > vto.NOISY_REST) for x in tries)
     streams = [x['stream'] for x in tries if 'stream' in x]
     stalled = sum(st['packets_after'] <= st['packets_before'] for st in streams)
     return (f'{name}: heard {heard}/{n}' + (f' ({codes})' if codes else '') + (f', connection dropped {dropped}/{n}' if dropped else '')

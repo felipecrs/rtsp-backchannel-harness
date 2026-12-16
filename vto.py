@@ -538,6 +538,41 @@ def wait_backchannel_free(max_s: float = 60) -> float:
     return now() - t
 
 
+NOISY_REST = 50  # a doorbell microphone at rest reads about 8; above this it hears the room and the sweep can't stand out
+MUTED_MAX = 30  # while the doorbell's own speaker plays, its microphone reads about 8 (13 to 25 at the edges), in a quiet room and a loud one
+MUTED_S = 1.0  # so long at that level, in all, counts as the microphone muting; the sweep's turnaround blips don't break it
+MUTED_SPAN_S = 2.0  # counted from the first low level: it lasts about as long as the 1.5 s sound, and a longer span only collects dips
+
+
+def judge(lv: list[int], duration: float = 1.5, before: float = 1.0, max_onset: float = 1.5, muting: bool = False) -> dict:
+    """Did the test sound come out, from the microphone levels (every 100 ms, `before` s before the talk onwards)?
+
+    'sweep': the level rises to 8 times the resting level (at least 60) within max_onset s of the talk and holds
+    0.2 s, so a car or a voice outside doesn't count (both happened on 2026-12-12).
+    'muted' (only with muting=True, and only in a noisy room, where the sweep is lost in the noise): the doorbell
+    mutes its microphone while its own speaker plays (9 of 9 talks on 2026-12-16), so the level drops to the floor
+    within max_onset s and stays there MUTED_S in all. A quiet room is already at the floor, so it proves nothing there,
+    and another camera's speaker doesn't mute the doorbell's microphone: leave muting off for those.
+    """
+    n0 = round(before / 0.1)
+    base = sorted(x for x in lv[:n0] if x >= 0) or [0]
+    baseline = base[len(base) // 2]
+    win = lv[n0:n0 + round((duration + 0.8) / 0.1)]
+    threshold = max(8 * baseline, 60)
+    onset = next((i for i in range(min(len(win) - 1, round(max_onset / 0.1) + 1))
+                  if win[i] >= threshold and win[i + 1] >= threshold), None)
+    how = None if onset is None else 'sweep'
+    # shortcut: a noisy room that goes quiet on its own looks the same (3 of 27 saved talks played by another camera, which doesn't
+    # mute the doorbell: rest 59 to 536), so 'muted' is weaker evidence than 'sweep'. Asking for a loud level just before the drop
+    # removes all 3 but also 25 of the 93 saved doorbell talks it counts; upgrade if a false 'heard' shows up.
+    if how is None and muting and baseline > NOISY_REST:
+        low = [i for i, x in enumerate(win) if 0 <= x <= MUTED_MAX]  # -1 is a gap in the stream, not silence
+        if low and low[0] <= round(max_onset / 0.1) and sum(i < low[0] + round(MUTED_SPAN_S / 0.1) for i in low) >= round(MUTED_S / 0.1):
+            how, onset = 'muted', low[0]
+    return {'heard': how is not None, 'how': how, 'baseline': baseline, 'peak': max(win, default=-1),
+            'onset_ms': None if onset is None else onset * 100, 'levels': lv, 'mic_gap': -1 in lv[n0:]}
+
+
 class Listener:
     """The doorbell's own microphone, through a plain session (no backchannel header), so it never takes the speaker."""
 
@@ -576,20 +611,9 @@ class Listener:
         return out
 
     def heard(self, t0: float, duration: float = 1.5, before: float = 1.0, after: float = 3.0,
-              max_onset: float = 1.5) -> dict:
-        """Did the test sound come out? It must start within max_onset s of t0 and last at least 0.2 s,
-        so a car or a voice outside doesn't count (both happened on 2026-12-12)."""
-        lv = self.levels(t0, before, after)
-        n0 = round(before / 0.1)
-        base = sorted(x for x in lv[:n0] if x >= 0) or [0]
-        baseline = base[len(base) // 2]
-        win = lv[n0:n0 + round((duration + 0.8) / 0.1)]
-        threshold = max(8 * baseline, 60)
-        onset = next((i for i in range(min(len(win) - 1, round(max_onset / 0.1) + 1))
-                      if win[i] >= threshold and win[i + 1] >= threshold), None)
-        peak = max(win, default=-1)
-        return {'heard': onset is not None, 'baseline': baseline, 'peak': peak,
-                'onset_ms': None if onset is None else onset * 100, 'levels': lv, 'mic_gap': -1 in lv[n0:]}
+              max_onset: float = 1.5, muting: bool = False) -> dict:
+        """Did the test sound come out? See judge(). Pass muting=True when the doorbell itself is the speaker."""
+        return judge(self.levels(t0, before, after), duration, before, max_onset, muting)
 
     def close(self):
         self._stop.set()

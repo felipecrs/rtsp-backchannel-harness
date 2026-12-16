@@ -62,12 +62,12 @@ def talk(s: Session, channel: int, listener: vto.Listener, codec=('PCMU', 8000))
     c = s.media('audio', 'sendonly').codec(*codec)
     t0 = s.send_audio(channel, c, vto.test_signal(c[2]))
     time.sleep(2.4)
-    h = listener.heard(t0)
-    return {k: h[k] for k in ('heard', 'baseline', 'peak', 'onset_ms')}
+    h = listener.heard(t0, muting=True)
+    return {k: h[k] for k in ('heard', 'how', 'baseline', 'peak', 'onset_ms')}
 
 
 def heard_str(h: dict) -> str:
-    return f"{'heard' if h['heard'] else 'NOT heard'} (peak {h['peak']}, rest {h['baseline']})"
+    return f"{'heard' if h['heard'] else 'NOT heard'}{' by ' + h['how'] if h['how'] else ''} (peak {h['peak']}, rest {h['baseline']})"
 
 
 # ---------------------------------------------------------------- scenarios

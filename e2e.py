@@ -201,8 +201,8 @@ def run_once(a) -> dict:
                 r = results[i]
                 t = base + r['start_s']
                 nxt = base + starts[i + 1] if i + 1 < len(starts) else t + 5
-                h = listener.heard(t, duration=min(3.0, max(1.0, nxt - t - 0.8)), before=1.0, after=5.0)
-                r.update({k: h[k] for k in ('heard', 'peak', 'baseline', 'onset_ms', 'levels')})
+                h = listener.heard(t, duration=min(3.0, max(1.0, nxt - t - 0.8)), before=1.0, after=5.0, muting=True)
+                r.update({k: h[k] for k in ('heard', 'how', 'peak', 'baseline', 'onset_ms', 'levels')})
                 if consumer:
                     r['consumer_max_gap_ms'] = round(consumer.max_gap_ms(t - 0.5, min(nxt, t + 4)))
                 r['log'] = g.log_between(t - 0.2, min(nxt, t + 4))
@@ -210,7 +210,7 @@ def run_once(a) -> dict:
                 gap = f", Frigate-like audio max gap {r['consumer_max_gap_ms']} ms" if consumer else ''
                 errs = [l for l in r['log'] if any(k in l for k in ("can't", 'reconnect', 'failed', 'ERR', 'WRN'))]
                 print(f"talk {i + 1} at {r['start_s']:5.1f} s: API {r['api']} in {r['api_ms']} ms, "
-                      f"{'heard' if r['heard'] else 'NOT heard'} (peak {r['peak']}, onset {r['onset_ms']} ms){gap}"
+                      f"{'heard' if r['heard'] else 'NOT heard'}{' by ' + r['how'] if r['how'] else ''} (peak {r['peak']}, onset {r['onset_ms']} ms){gap}"
                       + (f'\n    ' + '\n    '.join(e[:200] for e in errs[:6]) if errs else '') + (f"\n    API: {r['api_body']}" if r['api_body'] else ''))
         finally:
             for c in (consumer, listener):

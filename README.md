@@ -63,7 +63,7 @@ Starts a local go2rtc with the doorbell as a stream, keeps an RTSP reader on its
 python e2e.py --go2rtc /path/to/go2rtc --layout original --talks 5 --gap 8
 ```
 
-For each talk it reports go2rtc's API status and time, whether the sound was heard (peak level and onset), the longest gap in the reader's audio, and go2rtc's log lines about errors. With `--runs N` it restarts go2rtc each time and counts how many runs heard each talk.
+For each talk it reports go2rtc's API status and time, whether the sound was heard (by which test, peak level and onset), the longest gap in the reader's audio, and go2rtc's log lines about errors. With `--runs N` it restarts go2rtc each time and counts how many runs heard each talk.
 
 - `--layout original`: one source carries both the microphone and the speaker.
 - `--layout talk-only`: audio comes from a source without the speaker, and a second, talk-only source is opened per talk.
@@ -121,9 +121,14 @@ The heard and silent rows for the Thingino come from a night run (doorbell micro
 
 ## How it hears the sound
 
-A second RTSP session plays the doorbell's microphone. It doesn't ask for the speaker, so it never takes it. The level is measured every 100 ms. A talk counts as heard when the level, at least 60 and 8 times the resting level, starts within 1.5 s of the first packet and holds for 0.2 s. A car or a voice outside doesn't pass that.
+A second RTSP session plays the doorbell's microphone. It doesn't ask for the speaker, so it never takes it. The level is measured every 100 ms. A talk counts as heard by one of two tests, and the output and the saved JSON say which (`heard by sweep`, `"how": "muted"`).
 
-The microphone filters a steady tone or noise from its own speaker. Only loud square-wave sweeps get through: the level goes from 8 at rest to 70 to 2,200.
+- `sweep`: the level, at least 60 and 8 times the resting level, starts within 1.5 s of the talk and holds for 0.2 s. A car or a voice outside doesn't pass that. The microphone filters a steady tone or noise from its own speaker. Only loud square-wave sweeps get through: the level goes from 8 at rest to 70 to 2,200. In a louder room the sweep is lost in the noise.
+- `muted`: while its own speaker plays, the doorbell mutes its microphone. The level drops to the floor (about 8) for about as long as the sound. It starts 0.4 to 0.6 s after the talk request, with a short blip where the sweep turns around, at about 1.2 to 1.3 s. This happened in 9 of 9 talks on 2026-12-16, with the room at 100 to 4,000 before each talk, and the sweep test missed all 9.
+
+`muted` counts only when the room is noisy (resting level above 50) and the level drops to 30 or less within 1.5 s of the talk and stays there for 1.0 s in all, within 2.0 s of the first drop. In a quiet room the level is already about 8, so a drop to 8 means nothing. `probe.py` and `e2e.py` use it, because there the doorbell is the speaker. `camera.py` doesn't: the doorbell listens to another camera's speaker and doesn't mute.
+
+`muted` is weaker evidence than `sweep`, since a noisy room that goes quiet on its own looks the same. Replayed over the 405 saved doorbell talks, it counted 93 of the 96 noisy-room talks the sweep test had missed, and changed none of the 299 quiet-room talks (7 of those answered API 500 and played nothing). The false-positive rate comes from the 27 noisy-room talks saved while another camera's speaker played, when the doorbell doesn't mute: 3 passed the rule, at resting levels 59, 68 and 536. `python test_judge.py` checks the rule on made-up levels.
 
 ## Frigate extras
 
